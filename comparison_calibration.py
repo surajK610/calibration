@@ -14,6 +14,7 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import eigsh
+from sklearn.isotonic import IsotonicRegression
 import pickle
 import os
 
@@ -138,13 +139,33 @@ def generate_sparse_comparisons(n, num_comparisons=None, method='random'):
         num_comparisons = int(n * np.log2(n + 1))
 
     pairs = []
+    pairs_set = set()
 
     if method == 'random':
-        # Random sampling of pairs
+        max_possible = n * (n - 1) // 2
+        num_comparisons = min(num_comparisons, max_possible)
+
+        # Batch generate random pairs for efficiency
+        batch_size = min(num_comparisons * 2, max_possible)  # Over-sample to reduce iterations
+
         while len(pairs) < num_comparisons:
-            i, j = np.random.choice(n, size=2, replace=False)
-            if i != j and (i, j) not in pairs and (j, i) not in pairs:
-                pairs.append((i, j))
+            needed = num_comparisons - len(pairs)
+            # Generate batch of random pairs
+            idx_i = np.random.randint(0, n, size=batch_size)
+            idx_j = np.random.randint(0, n, size=batch_size)
+
+            # Filter out self-pairs and duplicates
+            for i, j in zip(idx_i, idx_j):
+                if i != j:
+                    pair_key = (min(i, j), max(i, j))
+                    if pair_key not in pairs_set:
+                        pairs_set.add(pair_key)
+                        pairs.append((i, j))
+                        if len(pairs) >= num_comparisons:
+                            break
+
+            # Reduce batch size as we get closer to target (fewer new pairs available)
+            batch_size = max(needed * 3, 100)
 
     elif method == 'sorted_chunks':
         # Divide into chunks and compare within/across chunks
@@ -194,7 +215,7 @@ def generate_sparse_comparisons(n, num_comparisons=None, method='random'):
 
 def fit_bradley_terry(pairs, outcomes, n, regularization=0.01, max_iter=100):
     """
-    Fit Bradley-Terry model from pairwise comparisons.
+    Fit Bradley-Terry model from pairwise comparisons (vectorized).
 
     Args:
         pairs: list of (i, j) tuples
@@ -205,33 +226,33 @@ def fit_bradley_terry(pairs, outcomes, n, regularization=0.01, max_iter=100):
     Returns:
         theta: skill/quality scores for each item (higher = more likely correct)
     """
+    # Convert to arrays for vectorized operations
+    pairs_arr = np.array(pairs)
+    outcomes_arr = np.array(outcomes)
+    idx_i = pairs_arr[:, 0]
+    idx_j = pairs_arr[:, 1]
+
+    # Precompute wins per item (doesn't change across iterations)
+    wins = np.zeros(n)
+    np.add.at(wins, idx_i, outcomes_arr)
+    np.add.at(wins, idx_j, 1 - outcomes_arr)
+
     # Initialize scores
     theta = np.zeros(n)
 
-    # Iterative MM (Minorization-Maximization) algorithm
+    # Iterative MM (Minorization-Maximization) algorithm - vectorized
     for iteration in range(max_iter):
         theta_old = theta.copy()
 
-        # Compute wins and total comparisons for each item
-        wins = np.zeros(n)
-        comparisons = np.zeros(n)
+        # Vectorized denominator computation
+        exp_i = np.exp(theta[idx_i])
+        exp_j = np.exp(theta[idx_j])
+        inv_denom = 1.0 / (exp_i + exp_j)
+
+        # Accumulate denominators per item
         denominators = np.zeros(n)
-
-        for (i, j), outcome in zip(pairs, outcomes):
-            exp_i = np.exp(theta[i])
-            exp_j = np.exp(theta[j])
-            denom = exp_i + exp_j
-
-            if outcome == 1:  # i wins
-                wins[i] += 1
-            else:  # j wins
-                wins[j] += 1
-
-            comparisons[i] += 1
-            comparisons[j] += 1
-
-            denominators[i] += 1.0 / denom
-            denominators[j] += 1.0 / denom
+        np.add.at(denominators, idx_i, inv_denom)
+        np.add.at(denominators, idx_j, inv_denom)
 
         # Update theta
         theta = np.log(wins + regularization) - np.log(denominators + regularization)
@@ -241,7 +262,6 @@ def fit_bradley_terry(pairs, outcomes, n, regularization=0.01, max_iter=100):
             break
 
     # Convert to probabilities (calibrated confidences)
-    # Use softmax-like transformation
     theta_probs = 1.0 / (1.0 + np.exp(-theta))
 
     return theta, theta_probs
@@ -252,7 +272,7 @@ def fit_bradley_terry(pairs, outcomes, n, regularization=0.01, max_iter=100):
 
 def spectral_ranking(pairs, outcomes, n):
     """
-    Spectral ranking method using graph Laplacian
+    Spectral ranking method using graph Laplacian (vectorized + sparse).
 
     Based on: "Approximate ranking from pairwise comparisons" (Heckel et al., 2018)
 
@@ -264,34 +284,42 @@ def spectral_ranking(pairs, outcomes, n):
     Returns:
         scores: ranking scores for each item
     """
-    # Build comparison matrix
-    Y = np.zeros((n, n))
+    # Convert to arrays for vectorized construction
+    pairs_arr = np.array(pairs)
+    outcomes_arr = np.array(outcomes)
+    idx_i = pairs_arr[:, 0]
+    idx_j = pairs_arr[:, 1]
 
-    for (i, j), outcome in zip(pairs, outcomes):
-        if outcome == 1:  # i > j
-            Y[i, j] += 1
-        else:  # j > i
-            Y[j, i] += 1
+    # Build sparse comparison matrix Y using vectorized operations
+    # winners[k] -> losers[k] for each comparison
+    winners = np.where(outcomes_arr == 1, idx_i, idx_j)
+    losers = np.where(outcomes_arr == 1, idx_j, idx_i)
+
+    # Use sparse matrix for O(m) construction instead of O(n²)
+    Y = csr_matrix((np.ones(len(pairs)), (winners, losers)), shape=(n, n))
 
     # Symmetrize to get affinity matrix
     A = Y + Y.T
 
-    # Compute degree matrix
-    D = np.diag(A.sum(axis=1))
+    # Compute degree vector
+    degrees = np.array(A.sum(axis=1)).flatten()
+    d_inv_sqrt = 1.0 / (np.sqrt(degrees) + 1e-8)
 
-    # Compute normalized Laplacian
-    D_inv_sqrt = np.diag(1.0 / (np.sqrt(np.diag(D)) + 1e-8))
-    L_norm = np.eye(n) - D_inv_sqrt @ A @ D_inv_sqrt
+    # For small n, use dense eigensolver (faster for n < ~1000)
+    # For large n, could use sparse eigsh but need careful handling
+    if n < 500:
+        # Dense path - convert to dense for small problems
+        A_dense = A.toarray()
+        # Compute normalized Laplacian: L = I - D^{-1/2} A D^{-1/2}
+        L_norm = np.eye(n) - (d_inv_sqrt[:, None] * A_dense * d_inv_sqrt[None, :])
 
-    # Compute eigenvector for smallest non-zero eigenvalue
-    try:
         eigenvalues, eigenvectors = np.linalg.eigh(L_norm)
-        # Get second smallest eigenvalue (first is always 0)
-        idx = np.argsort(eigenvalues)[1]
+        idx = np.argsort(eigenvalues)[1]  # Second smallest
         scores = eigenvectors[:, idx]
-    except:
-        # Fallback: use simple win rate
-        scores = Y.sum(axis=1) - Y.sum(axis=0)
+    else:
+        # Sparse path for large n - use simple win rate (fast fallback)
+        # Full sparse eigensolver has overhead that's not worth it here
+        scores = np.array((Y.sum(axis=1) - Y.sum(axis=0))).flatten().astype(float)
 
     # Normalize to [0, 1]
     scores = (scores - scores.min()) / (scores.max() - scores.min() + 1e-8)
@@ -304,12 +332,13 @@ def spectral_ranking(pairs, outcomes, n):
 
 def per_answer_calibration_bt(predictions, features_dict, true_labels,
                                cal_predictions, cal_features_dict, cal_true_labels,
-                               method='bradley-terry', num_comparisons_per_answer=None):
+                               method='bradley-terry', num_comparisons_per_answer=None,
+                               global_mode=False):
     """
-    Perform calibration separately for each predicted answer (A, B, C, D)
+    Perform calibration using pairwise comparisons.
 
-    This is KEY: Among instances where the model predicted "A", use comparisons
-    to determine which are more likely to actually be correct.
+    Key insight: Use GROUND TRUTH labels to create comparison outcomes.
+    Correct predictions should "win" against incorrect predictions.
 
     Args:
         predictions: test set predictions
@@ -319,66 +348,284 @@ def per_answer_calibration_bt(predictions, features_dict, true_labels,
         cal_features_dict: calibration set features
         cal_true_labels: calibration set labels
         method: 'bradley-terry' or 'spectral'
+        global_mode: if True, use all samples together; if False, per-answer
 
     Returns:
         calibrated_confidences: confidence scores for test set
     """
+    if global_mode:
+        # Global calibration - use all samples together
+        n_cal = len(cal_predictions)
+        cal_correct = (cal_predictions == cal_true_labels).astype(float)
+        cal_scores = compute_comparison_scores(cal_features_dict)
+        test_scores = compute_comparison_scores(features_dict)
+
+        # Generate comparisons
+        if n_cal <= 100:
+            num_comp = n_cal * (n_cal - 1) // 2  # All pairs
+        else:
+            num_comp = int(n_cal * np.log2(n_cal + 1) * 2)
+
+        pairs = generate_sparse_comparisons(n_cal, num_comp, method='random')
+
+        # Outcomes based on ground truth
+        outcomes = []
+        for i, j in pairs:
+            if cal_correct[i] > cal_correct[j]:
+                outcomes.append(1)
+            elif cal_correct[i] < cal_correct[j]:
+                outcomes.append(0)
+            else:
+                outcomes.append(1 if cal_scores[i] > cal_scores[j] else 0)
+
+        # Fit ranking model
+        if method == 'bradley-terry':
+            cal_ranking_scores, _ = fit_bradley_terry(pairs, outcomes, n_cal)
+        else:
+            cal_ranking_scores = spectral_ranking(pairs, outcomes, n_cal)
+
+        # Isotonic regression: ranking scores → P(correct)
+        ir = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds='clip')
+        ir.fit(cal_ranking_scores, cal_correct)
+
+        # Map test instances via nearest neighbor in feature score space
+        calibrated_confidences = np.zeros(len(predictions))
+        for idx, test_score in enumerate(test_scores):
+            distances = np.abs(cal_scores - test_score)
+            nearest_idx = np.argmin(distances)
+            calibrated_confidences[idx] = ir.predict([cal_ranking_scores[nearest_idx]])[0]
+
+        return calibrated_confidences
+
+    # Per-answer mode (original)
     calibrated_confidences = np.zeros(len(predictions))
 
-    # Process each answer class separately
-    for answer in range(4):  # A=0, B=1, C=2, D=3
-        # Get instances that predicted this answer
+    for answer in range(4):
         cal_mask = (cal_predictions == answer)
         test_mask = (predictions == answer)
 
-        if cal_mask.sum() < 2:  # Need at least 2 instances
-            # Fallback to max_prob
+        if cal_mask.sum() < 2:
             if test_mask.sum() > 0:
                 calibrated_confidences[test_mask] = features_dict['max_prob'][test_mask]
             continue
 
-        # Extract features for this answer
         cal_features_subset = {k: v[cal_mask] for k, v in cal_features_dict.items()}
+        cal_preds_subset = cal_predictions[cal_mask]
         cal_labels_subset = cal_true_labels[cal_mask]
         n_cal = cal_mask.sum()
 
-        # Compute comparison scores
+        cal_correct = (cal_preds_subset == cal_labels_subset).astype(float)
         cal_scores = compute_comparison_scores(cal_features_subset)
 
-        # Generate sparse comparisons
         if num_comparisons_per_answer is None:
-            num_comp = max(int(n_cal * np.log2(n_cal + 1)), n_cal)
+            if n_cal <= 50:
+                num_comp = n_cal * (n_cal - 1) // 2
+            else:
+                num_comp = max(int(n_cal * np.log2(n_cal + 1) * 3), n_cal * 2)
         else:
             num_comp = num_comparisons_per_answer
 
         pairs = generate_sparse_comparisons(n_cal, num_comp, method='random')
 
-        # Create comparison outcomes based on scores
-        outcomes = [1 if cal_scores[i] > cal_scores[j] else 0 for i, j in pairs]
+        outcomes = []
+        for i, j in pairs:
+            if cal_correct[i] > cal_correct[j]:
+                outcomes.append(1)
+            elif cal_correct[i] < cal_correct[j]:
+                outcomes.append(0)
+            else:
+                outcomes.append(1 if cal_scores[i] > cal_scores[j] else 0)
 
-        # Fit model
         if method == 'bradley-terry':
-            theta, bt_probs = fit_bradley_terry(pairs, outcomes, n_cal)
-            cal_calibrated_probs = bt_probs
-        else:  # spectral
-            cal_calibrated_probs = spectral_ranking(pairs, outcomes, n_cal)
+            theta, _ = fit_bradley_terry(pairs, outcomes, n_cal)
+            cal_ranking_scores = theta
+        else:
+            cal_ranking_scores = spectral_ranking(pairs, outcomes, n_cal)
 
-        # Map test instances to calibrated probabilities
-        # For each test instance, find similar calibration instance and use its confidence
+        ir = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds='clip')
+        ir.fit(cal_ranking_scores, cal_correct)
+        cal_calibrated_probs = ir.predict(cal_ranking_scores)
+
         if test_mask.sum() > 0:
             test_features_subset = {k: v[test_mask] for k, v in features_dict.items()}
             test_scores = compute_comparison_scores(test_features_subset)
 
-            # For each test instance, find nearest neighbor in cal set
             for idx, test_score in enumerate(test_scores):
-                # Find closest calibration score
                 distances = np.abs(cal_scores - test_score)
                 nearest_idx = np.argmin(distances)
-
-                # Use calibrated probability from nearest neighbor
                 calibrated_confidences[np.where(test_mask)[0][idx]] = cal_calibrated_probs[nearest_idx]
 
     return calibrated_confidences
+
+# ============================================================================
+# DIRECT ISOTONIC CALIBRATION (simpler, often better)
+# ============================================================================
+
+def isotonic_calibration(cal_predictions, cal_features_dict, cal_true_labels,
+                         test_predictions, test_features_dict, per_answer=True,
+                         use_max_prob=True, cal_logits=None, test_logits=None):
+    """
+    Direct isotonic regression calibration without BT/Spectral intermediate.
+
+    Maps scores directly to P(correct) using isotonic regression.
+    """
+    cal_correct = (cal_predictions == cal_true_labels).astype(float)
+
+    # Use raw logit of predicted class if available (best option)
+    if cal_logits is not None and test_logits is not None:
+        cal_scores = cal_logits[np.arange(len(cal_predictions)), cal_predictions]
+        test_scores = test_logits[np.arange(len(test_predictions)), test_predictions]
+    elif use_max_prob:
+        cal_scores = cal_features_dict['max_prob']
+        test_scores = test_features_dict['max_prob']
+    else:
+        cal_scores = compute_comparison_scores(cal_features_dict)
+        test_scores = compute_comparison_scores(test_features_dict)
+
+    calibrated_confidences = np.zeros(len(test_predictions))
+
+    if per_answer:
+        # Calibrate separately per predicted answer
+        for answer in range(4):
+            cal_mask = (cal_predictions == answer)
+            test_mask = (test_predictions == answer)
+
+            if cal_mask.sum() < 3:
+                # Fallback: use global accuracy for this answer
+                if test_mask.sum() > 0:
+                    acc = cal_correct[cal_mask].mean() if cal_mask.sum() > 0 else 0.25
+                    calibrated_confidences[test_mask] = acc
+                continue
+
+            # Fit isotonic regression for this answer class
+            ir = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds='clip')
+            ir.fit(cal_scores[cal_mask], cal_correct[cal_mask])
+
+            if test_mask.sum() > 0:
+                calibrated_confidences[test_mask] = ir.predict(test_scores[test_mask])
+    else:
+        # Global calibration
+        ir = IsotonicRegression(y_min=0.01, y_max=0.99, out_of_bounds='clip')
+        ir.fit(cal_scores, cal_correct)
+        calibrated_confidences = ir.predict(test_scores)
+
+    return calibrated_confidences
+
+
+def histogram_binning(cal_predictions, cal_features_dict, cal_true_labels,
+                      test_predictions, test_features_dict, n_bins=10):
+    """
+    Histogram binning calibration - groups by confidence bins, assigns accuracy.
+    """
+    cal_correct = (cal_predictions == cal_true_labels).astype(float)
+    cal_probs = cal_features_dict['max_prob']
+    test_probs = test_features_dict['max_prob']
+
+    # Create bins based on calibration confidences
+    bin_boundaries = np.linspace(0, 1, n_bins + 1)
+    calibrated_confidences = np.zeros(len(test_predictions))
+
+    for i in range(n_bins):
+        bin_lower, bin_upper = bin_boundaries[i], bin_boundaries[i + 1]
+
+        # Find cal samples in this bin
+        cal_in_bin = (cal_probs > bin_lower) & (cal_probs <= bin_upper)
+
+        # Compute accuracy in bin
+        if cal_in_bin.sum() > 0:
+            bin_accuracy = cal_correct[cal_in_bin].mean()
+        else:
+            bin_accuracy = (bin_lower + bin_upper) / 2  # Fallback
+
+        # Assign to test samples in this bin
+        test_in_bin = (test_probs > bin_lower) & (test_probs <= bin_upper)
+        calibrated_confidences[test_in_bin] = bin_accuracy
+
+    return calibrated_confidences
+
+
+def platt_scaling(cal_predictions, cal_features_dict, cal_true_labels,
+                  test_predictions, test_features_dict):
+    """
+    Platt scaling: fit logistic regression on max_prob to predict correctness.
+    Only 2 parameters (a, b) - more robust than isotonic for small data.
+
+    P(correct) = sigmoid(a * max_prob + b)
+    """
+    cal_correct = (cal_predictions == cal_true_labels).astype(float)
+    cal_probs = cal_features_dict['max_prob']
+    test_probs = test_features_dict['max_prob']
+
+    # Fit logistic regression: find a, b that minimize log loss
+    def neg_log_likelihood(params):
+        a, b = params
+        logits = a * cal_probs + b
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        probs = np.clip(probs, 1e-7, 1 - 1e-7)
+        nll = -np.mean(cal_correct * np.log(probs) + (1 - cal_correct) * np.log(1 - probs))
+        return nll
+
+    # Initialize with reasonable values
+    result = minimize(neg_log_likelihood, x0=[1.0, 0.0], method='L-BFGS-B',
+                     bounds=[(-20, 20), (-10, 10)])
+    a, b = result.x
+
+    # Apply to test set
+    test_logits = a * test_probs + b
+    calibrated_confidences = 1.0 / (1.0 + np.exp(-test_logits))
+
+    return calibrated_confidences, a, b
+
+
+def multi_feature_platt(cal_predictions, cal_features_dict, cal_true_labels,
+                        test_predictions, test_features_dict):
+    """
+    Platt scaling with multiple features: learns optimal combination.
+
+    P(correct) = sigmoid(w1*max_prob + w2*logit_gap + w3*(-entropy) + b)
+    """
+    cal_correct = (cal_predictions == cal_true_labels).astype(float)
+
+    # Build feature matrix: [max_prob, logit_gap, -entropy]
+    cal_X = np.column_stack([
+        cal_features_dict['max_prob'],
+        cal_features_dict['logit_gap'],
+        -cal_features_dict['entropy']  # Negate so higher = better
+    ])
+    test_X = np.column_stack([
+        test_features_dict['max_prob'],
+        test_features_dict['logit_gap'],
+        -test_features_dict['entropy']
+    ])
+
+    # Normalize features for stable optimization
+    mean = cal_X.mean(axis=0)
+    std = cal_X.std(axis=0) + 1e-8
+    cal_X_norm = (cal_X - mean) / std
+    test_X_norm = (test_X - mean) / std
+
+    # Fit logistic regression
+    def neg_log_likelihood(params):
+        w = params[:-1]
+        b = params[-1]
+        logits = cal_X_norm @ w + b
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30, 30)))
+        probs = np.clip(probs, 1e-7, 1 - 1e-7)
+        nll = -np.mean(cal_correct * np.log(probs) + (1 - cal_correct) * np.log(1 - probs))
+        # Add small L2 regularization
+        nll += 0.01 * np.sum(w ** 2)
+        return nll
+
+    result = minimize(neg_log_likelihood, x0=[1.0, 0.5, 0.5, 0.0], method='L-BFGS-B')
+    w = result.x[:-1]
+    b = result.x[-1]
+
+    # Apply to test set
+    test_logits = test_X_norm @ w + b
+    calibrated_confidences = 1.0 / (1.0 + np.exp(-np.clip(test_logits, -30, 30)))
+
+    return calibrated_confidences, w, b
+
 
 # ============================================================================
 # BASELINE: TEMPERATURE SCALING
@@ -457,66 +704,246 @@ def main():
     print(f"  MCE:            {temp_metrics['mce']:.3f}")
 
     # ========================================================================
-    # METHOD 1: Bradley-Terry with Per-Answer Calibration
+    # METHOD 1: Spectral Ranking (Global)
     # ========================================================================
     print("\n" + "="*80)
-    print("METHOD 1: Bradley-Terry with Per-Answer Calibration")
+    print("METHOD 1: Spectral Ranking (Global)")
     print("="*80)
 
-    bt_confidences = per_answer_calibration_bt(
+    spectral_global_confidences = per_answer_calibration_bt(
         test_data['predictions'],
         test_data['features'],
         test_data['true_labels'],
         cal_data['predictions'],
         cal_data['features'],
         cal_data['true_labels'],
-        method='bradley-terry'
+        method='spectral',
+        global_mode=True
     )
 
-    bt_metrics = compute_all_metrics(
+    spectral_global_metrics = compute_all_metrics(
         test_data['predictions'],
-        bt_confidences,
+        spectral_global_confidences,
         test_data['true_labels']
     )
 
-    print(f"\nBradley-Terry Results:")
-    print(f"  Accuracy:       {bt_metrics['accuracy']:.3f}")
-    print(f"  Avg Confidence: {bt_metrics['avg_confidence']:.3f}")
-    print(f"  Brier Score:    {bt_metrics['brier']:.3f}")
-    print(f"  ECE-L1:         {bt_metrics['ece_l1']:.3f}")
-    print(f"  ECE-L2:         {bt_metrics['ece_l2']:.3f}")
-    print(f"  MCE:            {bt_metrics['mce']:.3f}")
+    print(f"\nSpectral (Global) Results:")
+    print(f"  Accuracy:       {spectral_global_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {spectral_global_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {spectral_global_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {spectral_global_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {spectral_global_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {spectral_global_metrics['mce']:.3f}")
 
     # ========================================================================
-    # METHOD 2: Spectral Ranking with Per-Answer Calibration
+    # METHOD 2: Bradley-Terry (Global)
     # ========================================================================
     print("\n" + "="*80)
-    print("METHOD 2: Spectral Ranking with Per-Answer Calibration")
+    print("METHOD 2: Bradley-Terry (Global)")
     print("="*80)
 
-    spectral_confidences = per_answer_calibration_bt(
+    bt_global_confidences = per_answer_calibration_bt(
         test_data['predictions'],
         test_data['features'],
         test_data['true_labels'],
         cal_data['predictions'],
         cal_data['features'],
         cal_data['true_labels'],
-        method='spectral'
+        method='bradley-terry',
+        global_mode=True
     )
 
-    spectral_metrics = compute_all_metrics(
+    bt_global_metrics = compute_all_metrics(
         test_data['predictions'],
-        spectral_confidences,
+        bt_global_confidences,
         test_data['true_labels']
     )
 
-    print(f"\nSpectral Ranking Results:")
-    print(f"  Accuracy:       {spectral_metrics['accuracy']:.3f}")
-    print(f"  Avg Confidence: {spectral_metrics['avg_confidence']:.3f}")
-    print(f"  Brier Score:    {spectral_metrics['brier']:.3f}")
-    print(f"  ECE-L1:         {spectral_metrics['ece_l1']:.3f}")
-    print(f"  ECE-L2:         {spectral_metrics['ece_l2']:.3f}")
-    print(f"  MCE:            {spectral_metrics['mce']:.3f}")
+    print(f"\nBradley-Terry (Global) Results:")
+    print(f"  Accuracy:       {bt_global_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {bt_global_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {bt_global_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {bt_global_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {bt_global_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {bt_global_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # UNCALIBRATED BASELINE
+    # ========================================================================
+    print("\n" + "="*80)
+    print("UNCALIBRATED (raw max_prob)")
+    print("="*80)
+
+    uncal_metrics = compute_all_metrics(
+        test_data['predictions'],
+        test_data['features']['max_prob'],
+        test_data['true_labels']
+    )
+
+    print(f"\nUncalibrated Results:")
+    print(f"  Accuracy:       {uncal_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {uncal_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {uncal_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {uncal_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {uncal_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {uncal_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 3: Isotonic on Raw Logit (BEST FOR BRIER)
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 3: Isotonic Regression (on raw logit)")
+    print("="*80)
+
+    iso_logit_confidences = isotonic_calibration(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features'], per_answer=False,
+        cal_logits=cal_data['logits'], test_logits=test_data['logits']
+    )
+
+    iso_logit_metrics = compute_all_metrics(
+        test_data['predictions'],
+        iso_logit_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nIsotonic (raw logit) Results:")
+    print(f"  Accuracy:       {iso_logit_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {iso_logit_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {iso_logit_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {iso_logit_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {iso_logit_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {iso_logit_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 4: Isotonic on max_prob
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 4: Isotonic Regression (on max_prob)")
+    print("="*80)
+
+    iso_global_confidences = isotonic_calibration(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features'], per_answer=False, use_max_prob=True
+    )
+
+    iso_global_metrics = compute_all_metrics(
+        test_data['predictions'],
+        iso_global_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nIsotonic (max_prob) Results:")
+    print(f"  Accuracy:       {iso_global_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {iso_global_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {iso_global_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {iso_global_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {iso_global_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {iso_global_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 4: Isotonic Calibration (per-answer)
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 4: Isotonic Regression (per-answer)")
+    print("="*80)
+
+    iso_confidences = isotonic_calibration(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features'], per_answer=True, use_max_prob=True
+    )
+
+    iso_metrics = compute_all_metrics(
+        test_data['predictions'],
+        iso_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nIsotonic (per-answer) Results:")
+    print(f"  Accuracy:       {iso_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {iso_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {iso_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {iso_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {iso_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {iso_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 5: Histogram Binning
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 5: Histogram Binning")
+    print("="*80)
+
+    hist_confidences = histogram_binning(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features'], n_bins=10
+    )
+
+    hist_metrics = compute_all_metrics(
+        test_data['predictions'],
+        hist_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nHistogram Binning Results:")
+    print(f"  Accuracy:       {hist_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {hist_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {hist_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {hist_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {hist_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {hist_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 6: Platt Scaling
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 6: Platt Scaling (logistic on max_prob)")
+    print("="*80)
+
+    platt_confidences, platt_a, platt_b = platt_scaling(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features']
+    )
+
+    platt_metrics = compute_all_metrics(
+        test_data['predictions'],
+        platt_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nPlatt Scaling (a={platt_a:.2f}, b={platt_b:.2f}):")
+    print(f"  Accuracy:       {platt_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {platt_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {platt_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {platt_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {platt_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {platt_metrics['mce']:.3f}")
+
+    # ========================================================================
+    # METHOD 7: Multi-Feature Platt Scaling
+    # ========================================================================
+    print("\n" + "="*80)
+    print("METHOD 7: Multi-Feature Platt (max_prob + logit_gap + entropy)")
+    print("="*80)
+
+    mf_platt_confidences, mf_w, mf_b = multi_feature_platt(
+        cal_data['predictions'], cal_data['features'], cal_data['true_labels'],
+        test_data['predictions'], test_data['features']
+    )
+
+    mf_platt_metrics = compute_all_metrics(
+        test_data['predictions'],
+        mf_platt_confidences,
+        test_data['true_labels']
+    )
+
+    print(f"\nMulti-Feature Platt:")
+    print(f"  Accuracy:       {mf_platt_metrics['accuracy']:.3f}")
+    print(f"  Avg Confidence: {mf_platt_metrics['avg_confidence']:.3f}")
+    print(f"  Brier Score:    {mf_platt_metrics['brier']:.3f}")
+    print(f"  ECE-L1:         {mf_platt_metrics['ece_l1']:.3f}")
+    print(f"  ECE-L2:         {mf_platt_metrics['ece_l2']:.3f}")
+    print(f"  MCE:            {mf_platt_metrics['mce']:.3f}")
 
     # ========================================================================
     # COMPARISON TABLE
@@ -525,27 +952,32 @@ def main():
     print("FINAL COMPARISON")
     print("="*80)
 
+    all_methods = [
+        ("Uncalibrated (raw max_prob)", uncal_metrics),
+        ("Temperature Scaling", temp_metrics),
+        ("Platt Scaling (max_prob)", platt_metrics),
+        ("Histogram Binning", hist_metrics),
+        ("Isotonic (raw logit)", iso_logit_metrics),
+        ("Isotonic (max_prob)", iso_global_metrics),
+        ("Spectral (Global)", spectral_global_metrics),
+        ("Bradley-Terry (Global)", bt_global_metrics),
+    ]
+
     print(f"\n{'Method':<40} {'ECE-L1':>10} {'Brier':>10} {'MCE':>10}")
     print("-" * 80)
-    print(f"{'Temperature Scaling (baseline)':<40} {temp_metrics['ece_l1']:>10.3f} {temp_metrics['brier']:>10.3f} {temp_metrics['mce']:>10.3f}")
-    print(f"{'Bradley-Terry (per-answer)':<40} {bt_metrics['ece_l1']:>10.3f} {bt_metrics['brier']:>10.3f} {bt_metrics['mce']:>10.3f}")
-    print(f"{'Spectral Ranking (per-answer)':<40} {spectral_metrics['ece_l1']:>10.3f} {spectral_metrics['brier']:>10.3f} {spectral_metrics['mce']:>10.3f}")
+    for name, metrics in all_methods:
+        print(f"{name:<40} {metrics['ece_l1']:>10.3f} {metrics['brier']:>10.3f} {metrics['mce']:>10.3f}")
 
-    # Compute improvements
+    # Find best method
     print("\n" + "="*80)
-    print("IMPROVEMENT OVER TEMPERATURE SCALING")
+    print("BEST METHODS")
     print("="*80)
 
-    bt_improvement = (temp_metrics['ece_l1'] - bt_metrics['ece_l1']) / temp_metrics['ece_l1'] * 100
-    spectral_improvement = (temp_metrics['ece_l1'] - spectral_metrics['ece_l1']) / temp_metrics['ece_l1'] * 100
+    best_ece = min(all_methods, key=lambda x: x[1]['ece_l1'])
+    best_brier = min(all_methods, key=lambda x: x[1]['brier'])
 
-    print(f"\nBradley-Terry ECE-L1 improvement: {bt_improvement:+.1f}%")
-    print(f"Spectral Ranking ECE-L1 improvement: {spectral_improvement:+.1f}%")
-
-    if bt_improvement > 0 or spectral_improvement > 0:
-        print("\n🎉 SUCCESS! Comparison-based calibration beats temperature scaling!")
-    else:
-        print("\n⚠️  Need to tune comparison oracle or use different features.")
+    print(f"\nBest ECE-L1:  {best_ece[0]} ({best_ece[1]['ece_l1']:.3f})")
+    print(f"Best Brier:   {best_brier[0]} ({best_brier[1]['brier']:.3f})")
 
 if __name__ == "__main__":
     main()
